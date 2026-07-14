@@ -1,0 +1,303 @@
+---
+title: "Efecto del déficit hídrico y bioestimulantes sobre el crecimiento de girasol (*Helianthus annuus*)"
+subtitle: "Modelo Mixto para medidas repetidas y Análisis Multivariado (PCA)"
+author: "Edinson Lino Lara Melendez"
+format:
+  html:
+    toc: true
+    toc-expand: true
+    toc-depth: 4
+    toc-location: left
+    number-sections: true
+    self-contained: true
+    code-fold: true
+editor_options:
+  chunk_output_type: console
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+# Project Setup
+
+```{r}
+#| label: setup
+
+source('https://inkaverse.com/setup.r')
+
+library(nlme)
+library(emmeans)
+library(multcomp)
+library(car)
+library(FactoMineR)
+library(factoextra)
+library(cowplot)
+library(knitr)
+
+options(contrasts = c("contr.sum", "contr.poly"))  # SS tipo III válidas con interacción
+```
+
+# Data import
+
+```{r}
+gs <- "https://docs.google.com/spreadsheets/d/1plIGjoJFezsCNjMlqPB45qwBJf9TAUIOx_jllK9li1Y/edit?gid=65040912#gid=65040912" %>%
+  as_sheets_id()
+
+fb <- gs %>%
+  range_read(ss = ., sheet = "fb")
+```
+
+# Preparación de datos
+
+```{r}
+str(fb)
+colSums(is.na(fb))
+table(fb$block, fb$riego)  # balance del diseño: 6 bloques x 4 tratamientos
+
+# Varias columnas de medición (altp_1_cm, diam_1_mm) llegaron como texto con
+# unidades pegadas (ej. "2 cm", "2..5 cm"). Se limpian TODAS las columnas
+# altp_*/diam_* de una vez y se fuerzan a numérico.
+fb <- fb %>%
+  dplyr::mutate(
+    dplyr::across(
+      dplyr::matches("^(altp|diam)_\\d+_"),
+      ~ as.numeric(str_remove_all(str_replace_all(as.character(.x), "\\.\\.", "."), "[^0-9.]"))
+    ),
+    block = factor(block), plots = factor(plots),
+    trat  = factor(riego, levels = c("Control", "Sequia", "Sequia+org", "Sequia+com"),
+                   labels = c("Control", "Sequía", "Sequía + Bioestimulante Orgánico",
+                              "Sequía + Bioestimulante Comercial"))
+  )
+
+fb_long <- fb %>%
+  dplyr::select(plots, block, trat, dplyr::matches("^(altp|diam)_\\d+_")) %>%
+  tidyr::pivot_longer(dplyr::matches("^(altp|diam)_\\d+_"), names_to = c(".value", "dia"),
+                       names_pattern = "(altp|diam)_(\\d+)_.*") %>%
+  dplyr::rename(altura = altp, diametro = diam) %>%
+  dplyr::mutate(dia = as.numeric(dia), dia_f = factor(dia)) %>%
+  dplyr::arrange(plots, dia)
+
+summary(fb_long)
+```
+
+# Modelo estadístico
+
+El experimento es un **DBCA con 4 tratamientos y 6 bloques**, pero cada planta
+(unidad experimental) fue evaluada repetidamente en 5 días. Por eso el modelo
+incluye un término aleatorio para la planta anidada en bloque (sujeto de
+medidas repetidas) y una estructura de correlación temporal continua
+(`corCAR1`), ya que los días (1, 5, 9, 12, 16) no están equiespaciados:
+
+$$Y_{ijk} = \mu + B_i + T_j + D_k + (T\times D)_{jk} + p_{i(j)} + \varepsilon_{ijk}$$
+
+donde $B_i$ = bloque (aleatorio), $T_j$ = tratamiento, $D_k$ = día,
+$p_{i(j)}$ = planta dentro de bloque (aleatorio, sujeto repetido), y
+$\varepsilon_{ijk}$ el error intra-planta, correlacionado en el tiempo.
+
+# Análisis de varianza
+
+## Altura de planta (cm)
+
+#
+```{r}
+
+#| fig-width: 9
+#| fig-height: 5.5
+
+paleta <- c(
+  "Control" = "#4D4D4D",
+  "Sequía" = "#999999",
+  "Sequía + Bioestimulante Orgánico" = "#B2B2B2",
+  "Sequía + Bioestimulante Comercial" = "#E0E0E0"
+)
+
+graficar_comparacion <- function(mc, y_lab, titulo) {
+
+  dat <- as.data.frame(mc)
+
+  ggplot(dat, aes(x = dia_f, y = emmean, fill = trat)) +
+
+    geom_col(
+      position = position_dodge(width = 0.8),
+      color = "black",
+      width = 0.75
+    ) +
+
+    geom_errorbar(
+      aes(ymin = emmean - SE,
+          ymax = emmean + SE),
+      position = position_dodge(width = 0.8),
+      width = 0.25,
+      linewidth = 0.5
+    ) +
+
+    # Solo letras de Tukey
+    geom_text(
+      aes(
+        label = trimws(.group),
+        y = emmean + SE + max(dat$SE) * 0.25
+      ),
+      position = position_dodge(width = 0.8),
+      size = 4.5,
+      fontface = "bold",
+      color = "black"
+    ) +
+
+    scale_fill_manual(values = paleta) +
+
+    labs(
+      title = titulo,
+      x = "Días",
+      y = y_lab,
+      fill = "Tratamiento"
+    ) +
+
+    theme_classic(base_size = 12) +
+
+    theme(
+      axis.text = element_text(size = 11, color = "black"),
+      axis.title = element_text(size = 12, face = "bold"),
+      axis.line = element_line(color = "black", linewidth = 0.6),
+      axis.ticks = element_line(color = "black", linewidth = 0.6),
+
+      legend.position = "top",
+      legend.title = element_text(face = "bold"),
+
+      plot.title = element_text(
+        face = "bold",
+        hjust = 0.5,
+        size = 13
+      )
+    )
+}
+
+#==========================
+# Altura
+#==========================
+
+p1 <- graficar_comparacion(
+  mc_altura,
+  "Altura de planta (cm)",
+  "Comparación de medias — Altura"
+)
+
+print(p1)
+
+#==========================
+# Diámetro
+#==========================
+
+p2 <- graficar_comparacion(
+  mc_diametro,
+  "Diámetro del tallo (mm)",
+  "Comparación de medias — Diámetro"
+)
+
+print(p2)
+   
+```
+
+
+
+#Curva de Crecimiento
+```{r}
+#| fig-width: 9
+#| fig-height: 5.5
+
+paleta_lineas <- c("Control" = "#1B4F72", "Sequía" = "#C0392B",
+                    "Sequía + Bioestimulante Orgánico" = "#1E8449",
+                    "Sequía + Bioestimulante Comercial" = "#B9770E")
+
+graficar_curva <- function(mc, y_lab, titulo) {
+  dat <- as.data.frame(mc) %>%
+    dplyr::mutate(dia = as.numeric(as.character(dia_f)))
+
+  ggplot(dat, aes(x = dia, y = emmean, color = trat, shape = trat)) +
+    geom_line(linewidth = 0.7) +
+    geom_point(size = 2.8) +
+    geom_errorbar(aes(ymin = emmean - SE, ymax = emmean + SE), width = 0.4, linewidth = 0.5) +
+    scale_color_manual(values = paleta_lineas) +
+    labs(title = titulo, x = "Días",
+         y = y_lab, color = "Tratamiento", shape = "Tratamiento") +
+    theme_classic(base_size = 12) +
+    theme(
+      legend.position = "top",
+      legend.title = element_text(face = "bold"),
+      axis.title = element_text(face = "bold"),
+      plot.title = element_text(face = "bold", hjust = 0.5)
+    )
+}
+
+p3 <- graficar_curva(mc_altura, "Altura de planta (cm)", "Curva de crecimiento — Altura")
+print(p3)
+
+p4 <- graficar_curva(mc_diametro, "Diámetro del tallo (mm)", "Curva de crecimiento — Diámetro")
+print(p4)
+
+library(patchwork)
+p3 + p4 + plot_annotation(tag_levels = "A")
+```
+
+
+
+
+
+# Análisis Multivariado (PCA)
+
+Se caracteriza a cada planta por su trayectoria completa de crecimiento (10
+variables: altura y diámetro en los 5 días), usando `bloque` y `tratamiento`
+como variables cualitativas suplementarias (no participan en el cálculo de los
+componentes, solo se proyectan para interpretar patrones).
+
+```{r}
+#| eval: true
+
+dtx <- fb %>%
+  dplyr::select(trat, dplyr::matches("^(altp|diam)_\\d+_")) %>%
+  as.data.frame()
+
+mv <- dtx %>%
+  PCA(scale.unit = TRUE, graph = FALSE, quali.sup = 1)
+
+var <- mv %>%
+  plot.PCA(choix = c("var"), cex = 0.7)
+
+cos <- mv %>%
+  fviz_pca_var(col.var = "cos2", gradient.cols = inti:::paleta(),
+               repel = TRUE, labelsize = 2)
+
+# habillage = 1 -> colorea los individuos por "trat" (única variable cualitativa ahora)
+ind <- mv %>%
+  plot.PCA(choix = c("ind"), cex = 0.7, label = "ind",
+           invisible = "quali", habillage = 1, col.hab = inti:::paleta())
+
+pcainfo <- factoextra::get_pca(mv); pcainfo
+
+pcainfo$cor %>% kable(caption = "Correlación variable-componente")
+pcainfo$contrib %>% kable(caption = "Contribución de las variables")
+pcainfo$cos2 %>% kable(caption = "Calidad de representación (cos2)")
+
+fviz_pca_ind(mv, habillage = 1, addEllipses = TRUE, ellipse.level = 0.95,
+             palette = inti:::paleta(), repel = TRUE, label = "none") +
+  labs(title = "Agrupamiento de plantas según trayectoria de crecimiento")
+
+# nb.clust = 4 fuerza 4 clústeres (alineados con los 4 tratamientos), evitando
+# que el algoritmo automático elija una partición con clústeres muy pequeños
+cls <- mv %>% HCPC(nb.clust = 4, graph = FALSE)
+
+map <- \() {plot.HCPC(cls, choice = "map", draw.tree = FALSE)}
+
+cls$data.clust                       # membresía de clúster por planta
+cls$desc.var$quanti                  # variables cuantitativas que caracterizan cada clúster
+cls$desc.var$category                # variables cualitativas asociadas a cada clúster
+table(cls$data.clust$clust)          # número de individuos por clúster
+
+dir.create("manuscript", showWarnings = FALSE)
+
+plot <- list(var, cos, ind, map) %>%
+  plot_grid(plotlist = ., ncol = 2, labels = "auto") %>%
+  ggsave(plot = ., "manuscript/pca_girasol.jpg", units = "cm", width = 30, height = 30)
+
+plot %>% include_graphics()
+```
